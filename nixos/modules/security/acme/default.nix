@@ -343,7 +343,25 @@ let
         ++ lib.optionals data.ocspMustStaple [ "--must-staple" ]
         ++ lib.optionals (data.profile != null) [ "--profile=${data.profile}" ]
         ++ data.extraLegoRenewFlags
+        ++ lib.optionals data.tlsa.enable [ "--reuse-key" ]
       );
+
+      tlsaKeyType = lib.toLower data.keyType;
+
+      tlsaNextKey = lib.escapeShellArg "/var/lib/acme/.tlsa/${cert}/${tlsaKeyType}.key";
+
+      tlsaPublish = pkgs.writeShellScript "cf-tlsa-publish" ''
+        set -eu
+        for var in {CF,CLOUDFLARE}_{DNS,ZONE}_API_TOKEN; do
+          file=''${var}_FILE
+          if [ -z "''${!var:-}" ] && [ -n "''${!file:-}" ]; then
+            printf -v "$var" %s "$(< "''${!file}")"
+          fi
+        done
+        export CF_DNS_API_TOKEN=''${CF_DNS_API_TOKEN:-''${CLOUDFLARE_DNS_API_TOKEN:?a Cloudflare DNS API token is required}}
+        export CF_ZONE_API_TOKEN=''${CF_ZONE_API_TOKEN:-''${CLOUDFLARE_ZONE_API_TOKEN:-$CF_DNS_API_TOKEN}}
+        exec ${lib.getExe data.tlsa.package} "$@"
+      '';
 
       certificateKey = if data.csrKey != null then "${data.csrKey}" else "certificates/${keyName}.key";
     in
@@ -503,7 +521,8 @@ let
               "acme/.lego/${cert}"
               "acme/.lego/${cert}/${certDir}"
               "acme/.lego/accounts/${accountHash}"
-            ];
+            ]
+            ++ lib.optional data.tlsa.enable "acme/.tlsa/${cert}";
 
             # Needs to be space separated, but can't use a multiline string because that'll include newlines
             BindPaths = [
@@ -605,6 +624,15 @@ let
             exit 1
           fi
 
+          ${lib.optionalString data.tlsa.enable ''
+            if [ -f ${tlsaNextKey} ]; then
+              export LEGO_PRIVATE_KEY=${tlsaNextKey}
+              if [ -e '${certificateKey}' ]; then
+                install -m 600 ${tlsaNextKey} '${certificateKey}'
+              fi
+            fi
+          ''}
+
           # Check if the existing certificate can be renewed.
           if [ -e '${certificateKey}' ] && [ -e 'certificates/${keyName}.crt' ];
           then
@@ -655,7 +683,30 @@ let
             cp -vp 'certificates/${keyName}.issuer.crt' out/chain.pem
             ln -sf fullchain.pem out/cert.pem
             cat out/key.pem out/fullchain.pem > out/full.pem
+          ${lib.optionalString data.tlsa.enable "else cp out/key.pem '${certificateKey}'"}
           fi
+
+          ${lib.optionalString data.tlsa.enable ''
+            spki() { openssl pkey -in "$1" -pubout -outform DER | sha256sum | cut -d' ' -f1; }
+            current=$(spki out/key.pem)
+            if [ ! -f ${tlsaNextKey} ] || [ "$(spki ${tlsaNextKey})" = "$current" ]; then
+              openssl genpkey -out ${tlsaNextKey} ${
+                if lib.hasPrefix "ec" tlsaKeyType then
+                  "-algorithm EC -pkeyopt ec_paramgen_curve:P-${lib.removePrefix "ec" tlsaKeyType}"
+                else if lib.hasPrefix "rsa" tlsaKeyType then
+                  "-algorithm RSA -pkeyopt rsa_keygen_bits:${lib.removePrefix "rsa" tlsaKeyType}"
+                else if lib.hasPrefix "mldsa" tlsaKeyType then
+                  "-algorithm ML-DSA-${lib.removePrefix "mldsa" tlsaKeyType} -provparam ml-dsa.output_formats=seed-only"
+                else
+                  throw "security.acme.certs.${cert}.keyType `${data.keyType}` is not supported with TLSA"
+              }
+            fi
+            next=$(spki ${tlsaNextKey})
+            ${lib.getExe pkgs.jq} --arg current "$current" --arg next "$next" \
+              'map_values(. + { current_hash: $current, next_hash: $next })' \
+              <<< ${lib.escapeShellArg (builtins.toJSON data.tlsa.records)} \
+              | ${tlsaPublish} --zone ${lib.escapeShellArg data.tlsa.zone} --json -
+          ''}
 
           # Keep permissions consistent. Needs to be in sync with the other scripts.
           for fixpath in out certificates; do
@@ -988,6 +1039,52 @@ let
           default = "_mkRemovedOptionModule";
         };
 
+        tlsa = {
+          enable = lib.mkEnableOption "DANE TLSA record management for this certificate";
+
+          package = lib.mkPackageOption pkgs "cf_tlsa_publish" { };
+
+          zone = lib.mkOption {
+            type = lib.types.nonEmptyStr;
+            example = "example.com";
+            description = ''
+              The Cloudflare DNS zone name in which to create TLSA records.
+              The API tokens are read from `CF_DNS_API_TOKEN` and `CF_ZONE_API_TOKEN`,
+              their `CLOUDFLARE_` or `_FILE` variants, set through {option}`environmentFile`
+              or {option}`credentialFiles`. The zone token defaults to the DNS token.
+            '';
+          };
+
+          records = lib.mkOption {
+            type = lib.types.attrsOf (
+              lib.types.submodule {
+                options.ttl = lib.mkOption {
+                  type = lib.types.ints.between 60 86400;
+                  default = 3600;
+                  description = "TTL in seconds for the published TLSA DNS record.";
+                };
+              }
+            );
+            default = lib.optionalAttrs (!lib.hasPrefix "*." config.domain) {
+              "_443._tcp.${config.domain}" = { };
+            };
+            defaultText = lib.literalExpression ''
+              lib.optionalAttrs (!lib.hasPrefix "*." config.domain) { "_443._tcp.''${config.domain}" = { }; }
+            '';
+            example = {
+              "_443._tcp.example.com" = { };
+              "_25._tcp.mail.example.com".ttl = 300;
+            };
+            description = ''
+              TLSA records to publish, keyed by owner name (`_<port>._<protocol>.<host>`).
+              All records carry the SPKI hashes of this certificate's current and next key.
+              {option}`extraDomainNames` are not included by default.
+              The record of the previous key is removed once a new certificate is installed,
+              so every service using this certificate must be listed in {option}`reloadServices`.
+            '';
+          };
+        };
+
         # allowKeysForGroup option has been removed
         allowKeysForGroup = lib.mkOption {
           visible = false;
@@ -1292,6 +1389,13 @@ in
               ) certs;
               message = ''
                 When passing a certificate signing request both `security.acme.certs.${cert}.csr` and `security.acme.certs.${cert}.csrKey` need to be set.
+              '';
+            }
+
+            {
+              assertion = !data.tlsa.enable || data.csr == null;
+              message = ''
+                `security.acme.certs.${cert}.tlsa` cannot be used together with `security.acme.certs.${cert}.csr`.
               '';
             }
           ]) cfg.certs
