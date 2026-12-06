@@ -2,6 +2,7 @@
   callPackage,
   lib,
   fetchurl,
+  fetchFromGitHub,
   fetchpatch,
   autoreconfHook,
 }:
@@ -10,15 +11,24 @@ let
 
   # Gets the OpenSSH mirror URL.
   urlFor = version: "mirror://openbsd/OpenSSH/portable/openssh-${version}.tar.gz";
+
+  # Fix the build with --without-openssl (linkOpenssl = false) in 10.6p2.
+  authPasswdIncludeStdlibPatch = fetchpatch {
+    name = "openssh-auth-passwd-include-stdlib.patch";
+    url = "https://github.com/openssh/openssh-portable/commit/102bee7f3a873b39784c909ba238c90b0b4c395f.patch";
+    hash = "sha256-78EBwPsR5NREMGQYvfFLBeW6p4AyrnMs8rEGwdiTt0g=";
+  };
 in
 {
   openssh = common rec {
     pname = "openssh";
-    version = "10.6p2";
+    version = "10.6p2-unstable-2026-12-06";
 
-    src = fetchurl {
-      url = urlFor version;
-      hash = "sha256-muRIcgkM8vBrPPn/FH5/FvMJZxNAdj7S+ZJIOYrinVs=";
+    src = fetchFromGitHub {
+      owner = "openssh";
+      repo = "openssh-portable";
+      rev = "0b7ebf7749a68badb2ef4f85ee7d645780d9ef2d";
+      hash = "sha256-MjNKISWBNtK32RvRz8M3FFmAZjBdPd1jxyOo9iFPk3Q=";
     };
 
     extraPatches = [
@@ -55,6 +65,7 @@ in
         hpnPatch = "${urlBase}/extra-patch-hpn";
       in
       [
+        authPasswdIncludeStdlibPatch
         ./ssh-keysign-8.5.patch
 
         # the blocklistd patch from FreeBSD ports is now required for HPN,
@@ -103,6 +114,7 @@ in
     };
 
     extraPatches = [
+      authPasswdIncludeStdlibPatch
       ./ssh-keysign-8.5.patch
 
       (fetchpatch {
