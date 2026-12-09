@@ -29,6 +29,11 @@ rustPlatform.buildRustPackage (finalAttrs: {
   __structuredAttrs = true;
   strictDeps = true;
 
+  env = {
+    RUSTFLAGS = "-C target-cpu=x86-64-v3";
+    CFLAGS = "-march=x86-64-v3";
+  };
+
   nativeBuildInputs = [
     pkg-config
   ];
