@@ -10,13 +10,13 @@
 }:
 buildNpmPackage (finalAttrs: {
   pname = "bulwark";
-  version = "1.22.0";
+  version = "1.22.2";
 
   src = fetchFromGitHub {
     owner = "bulwarkmail";
     repo = "webmail";
     tag = finalAttrs.version;
-    hash = "sha256-RA0lM/lg3m4ooJqRC3XdkTw/7evIH+dm+oZfHBEeaSE=";
+    hash = "sha256-Ap2i0TpFew7vBBY4GeHuG1b5oCsHAol60JZMCPH+jno=";
     leaveDotGit = true;
     postFetch = ''
       cd "$out"
@@ -24,7 +24,7 @@ buildNpmPackage (finalAttrs: {
       find "$out" -name .git -print0 | xargs -0 rm -rf
     '';
   };
-  npmDepsHash = "sha256-vr9t2zRfp2hvvE03Bomdb63cyPB5c25F30Tws2UbzsM=";
+  npmDepsHash = "sha256-OEHTXSzaydDlZ0A6BzIa7wg9QS6QsI59+3e3gsF91QM=";
 
   strictDeps = true;
 
